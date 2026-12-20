@@ -320,6 +320,32 @@ pub trait SorobanForgeMarketplaceRoyalties {
         amount: i128,
     ) -> Result<SaleQuote, soroban_forge_shared_utils::ForgeError>;
 
+    /// Quote a batch of up to [`MAX_SETTLE_SALES`] sales of `collection`
+    /// (read-only view), taking the same `sales` argument as `settle_sales`.
+    ///
+    /// Returns a [`BatchQuote`]: one [`SaleQuote`] per sale in order, plus the
+    /// gross, royalty, and seller totals. It runs the same validation and
+    /// split math as `settle_sales` — including the aggregate check against
+    /// the stored summary — so it fails with the same errors, and the quote
+    /// matches what `settle_sales` would pay. The seller addresses in `sales`
+    /// are validated by the type only and do not affect the quote.
+    ///
+    /// No storage mutation, no authorization, no events, no TTL extension.
+    ///
+    /// # Errors
+    ///
+    /// * [`ForgeError::NotFound`] — no royalty configuration for this
+    ///   collection.
+    /// * [`ForgeError::InvalidInput`] — `sales` is empty, holds more than
+    ///   [`MAX_SETTLE_SALES`] entries, or any amount is `<= 0`.
+    /// * [`ForgeError::ArithmeticOverflow`] — the split math or the aggregate
+    ///   summary delta overflowed, as it would at settlement time.
+    fn quote_sales(
+        env: Env,
+        collection: Address,
+        sales: soroban_sdk::Vec<(Address, i128)>,
+    ) -> Result<BatchQuote, soroban_forge_shared_utils::ForgeError>;
+
     /// Preview seller proceeds and each royalty payment in registration order.
     fn preview_settlement(
         env: Env,
@@ -478,6 +504,27 @@ pub struct CollectionConfig {
     /// Pending recipient rotations as `(current, proposed)` pairs for every
     /// configured recipient with a rotation in flight.
     pub pending_rotations: soroban_sdk::Vec<(Address, Address)>,
+}
+
+/// The quotes and totals for a batch of sales, as returned by
+/// [`MarketplaceRoyalties::quote_sales`].
+///
+/// Batch counterpart of [`SaleQuote`]: `quotes` holds one [`SaleQuote`] per
+/// sale in request order, and the totals are exactly what a `settle_sales`
+/// call with the same arguments would add to the collection's
+/// [`SettlementSummary`] (`gross_total` to `gross_volume`, `royalty_total` to
+/// `royalties_paid`). `royalty_total + seller_total == gross_total` exactly.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchQuote {
+    /// One quote per sale, in the order the sales were supplied.
+    pub quotes: soroban_sdk::Vec<SaleQuote>,
+    /// Sum of every sale amount in the batch.
+    pub gross_total: i128,
+    /// Sum of every royalty share across all sales and recipients.
+    pub royalty_total: i128,
+    /// Sum of every seller net: `gross_total - royalty_total`.
+    pub seller_total: i128,
 }
 
 /// Read-only breakdown of a sale using the currently registered split.
@@ -644,6 +691,7 @@ impl MarketplaceRoyalties {
         clear_pending_rotations_for_collection(&env, &royalty.collection, &recipients);
 
         events::royalty_configured(&env, &royalty);
+        events::royalty_splits_configured(&env, &royalty.collection, &recipients, total);
         Ok(())
     }
 
@@ -898,6 +946,7 @@ impl MarketplaceRoyalties {
         if env.storage().persistent().has(&splits_key) {
             bump_entry(&env, &splits_key);
         }
+        bump_max_cap(&env, &collection);
         let tiers_key = DataKey::Tiers(collection.clone());
         if env.storage().persistent().has(&tiers_key) {
             bump_entry(&env, &tiers_key);
@@ -991,6 +1040,7 @@ impl MarketplaceRoyalties {
         if env.storage().persistent().has(&splits_key) {
             bump_entry(&env, &splits_key);
         }
+        bump_max_cap(&env, &collection);
         let tiers_key = DataKey::Tiers(collection.clone());
         if env.storage().persistent().has(&tiers_key) {
             bump_entry(&env, &tiers_key);
@@ -1034,20 +1084,7 @@ impl MarketplaceRoyalties {
         payer: Address,
         sales: soroban_sdk::Vec<(Address, i128)>,
     ) -> Result<soroban_sdk::Vec<Settlement>, ForgeError> {
-        let royalty: Royalty = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Royalty(collection.clone()))
-            .ok_or(ForgeError::NotFound)?;
-        let count = sales.len();
-        if count == 0 || count > MAX_SETTLE_SALES {
-            return Err(ForgeError::InvalidInput);
-        }
-        for (_, amount) in sales.iter() {
-            if amount <= 0 {
-                return Err(ForgeError::InvalidInput);
-            }
-        }
+        let royalty = validate_batch(&env, &collection, &sales)?;
         collection.require_auth();
         payer.require_auth();
 
@@ -1055,31 +1092,21 @@ impl MarketplaceRoyalties {
         // first transfer: per-sale split math, the aggregate deltas, and the
         // checked add against the stored summary — so an arithmetic failure
         // anywhere in the batch can never strand funds mid-settlement.
-        let recipients = royalty_splits(&env, &royalty)?;
-        let tiers = royalty_tiers(&env, &collection);
-        let mut settlements = soroban_sdk::Vec::new(&env);
-        let mut per_sale_shares = soroban_sdk::Vec::new(&env);
-        let mut staged_earnings = soroban_sdk::Vec::new(&env);
-        let mut gross_volume: i128 = 0;
-        let mut royalties_paid: i128 = 0;
+        let BatchPlan {
+            recipients,
+            settlements,
+            per_sale_shares,
+            gross_volume,
+            royalties_paid,
+            summary,
+            ..
+        } = plan_batch(&env, &collection, &royalty, &sales)?;
+        let count = sales.len();
         let emit_per_sale = count <= 10;
-        for (_, amount) in sales.iter() {
-            let (shares, royalty_share, seller_net) =
-                split_recipients_for_amount(&env, amount, &royalty, &recipients, tiers.as_ref())?;
+        let mut staged_earnings = soroban_sdk::Vec::new(&env);
+        for shares in per_sale_shares.iter() {
             stage_recipient_earnings(&env, &token, &recipients, &shares, &mut staged_earnings)?;
-            gross_volume = gross_volume
-                .checked_add(amount)
-                .ok_or(ForgeError::ArithmeticOverflow)?;
-            royalties_paid = royalties_paid
-                .checked_add(royalty_share)
-                .ok_or(ForgeError::ArithmeticOverflow)?;
-            settlements.push_back(Settlement {
-                royalty_share,
-                seller_net,
-            });
-            per_sale_shares.push_back(shares);
         }
-        let summary = next_summary(&env, &collection, count, gross_volume, royalties_paid)?;
         let token_summary = next_summary_for_token(
             &env,
             &collection,
@@ -1156,6 +1183,7 @@ impl MarketplaceRoyalties {
         if env.storage().persistent().has(&splits_key) {
             bump_entry(&env, &splits_key);
         }
+        bump_max_cap(&env, &collection);
         let tiers_key = DataKey::Tiers(collection);
         if env.storage().persistent().has(&tiers_key) {
             bump_entry(&env, &tiers_key);
@@ -1252,6 +1280,53 @@ impl MarketplaceRoyalties {
             royalty_bps: effective_bps_for_amount(&royalty, tiers.as_ref(), amount),
             royalty_amount,
             seller_net,
+        })
+    }
+
+    /// Quote a batch of sales of `collection` (read-only view).
+    ///
+    /// Settle-parity: takes the same `sales` argument as `settle_sales` and
+    /// runs the same [`validate_batch`] and [`plan_batch`] code, so it fails
+    /// with the same errors — `NotFound`, `InvalidInput` for an empty or
+    /// oversized batch or a non-positive amount, and `ArithmeticOverflow`
+    /// from the split math or the aggregate summary check — and the returned
+    /// per-sale quotes and totals are the numbers `settle_sales` pays,
+    /// rounding included. No authorization, no transfers, no events, and no
+    /// storage writes or TTL extensions.
+    pub fn quote_sales(
+        env: Env,
+        collection: Address,
+        sales: soroban_sdk::Vec<(Address, i128)>,
+    ) -> Result<BatchQuote, ForgeError> {
+        let royalty = validate_batch(&env, &collection, &sales)?;
+        let plan = plan_batch(&env, &collection, &royalty, &sales)?;
+        let mut quotes = soroban_sdk::Vec::new(&env);
+        for (index, (_, gross)) in sales.iter().enumerate() {
+            let index = index as u32;
+            let settlement = plan
+                .settlements
+                .get(index)
+                .ok_or(ForgeError::InvalidInput)?;
+            let royalty_bps = plan
+                .royalty_bps
+                .get(index)
+                .ok_or(ForgeError::InvalidInput)?;
+            quotes.push_back(SaleQuote {
+                gross,
+                royalty_bps,
+                royalty_amount: settlement.royalty_share,
+                seller_net: settlement.seller_net,
+            });
+        }
+        let seller_total = plan
+            .gross_volume
+            .checked_sub(plan.royalties_paid)
+            .ok_or(ForgeError::ArithmeticOverflow)?;
+        Ok(BatchQuote {
+            quotes,
+            gross_total: plan.gross_volume,
+            royalty_total: plan.royalties_paid,
+            seller_total,
         })
     }
 
@@ -1463,6 +1538,95 @@ impl MarketplaceRoyalties {
     }
 }
 
+/// Everything `settle_sales` and `quote_sales` derive from a validated batch,
+/// computed before any transfer or storage write.
+struct BatchPlan {
+    /// The collection's recipients in registration order.
+    recipients: soroban_sdk::Vec<RoyaltyShare>,
+    /// Effective royalty rate applied to each sale, in sale order.
+    royalty_bps: soroban_sdk::Vec<u32>,
+    /// Aggregate royalty share and seller net for each sale, in sale order.
+    settlements: soroban_sdk::Vec<Settlement>,
+    /// Each recipient's floored share for each sale, in sale order.
+    per_sale_shares: soroban_sdk::Vec<soroban_sdk::Vec<i128>>,
+    /// Sum of every sale amount.
+    gross_volume: i128,
+    /// Sum of every royalty share across all sales and recipients.
+    royalties_paid: i128,
+    /// The stored summary with the batch's deltas added, not yet written.
+    summary: SettlementSummary,
+}
+
+/// Load the collection's configuration and validate the batch's shape:
+/// `NotFound` for an unregistered collection, then `InvalidInput` for an
+/// empty or oversized batch or any non-positive amount. Shared by
+/// `settle_sales` and `quote_sales` so both reject the same inputs.
+fn validate_batch(
+    env: &Env,
+    collection: &Address,
+    sales: &soroban_sdk::Vec<(Address, i128)>,
+) -> Result<Royalty, ForgeError> {
+    let royalty: Royalty = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Royalty(collection.clone()))
+        .ok_or(ForgeError::NotFound)?;
+    let count = sales.len();
+    if count == 0 || count > MAX_SETTLE_SALES {
+        return Err(ForgeError::InvalidInput);
+    }
+    for (_, amount) in sales.iter() {
+        if amount <= 0 {
+            return Err(ForgeError::InvalidInput);
+        }
+    }
+    Ok(royalty)
+}
+
+/// Compute a validated batch's per-sale split math, its aggregate deltas, and
+/// the checked add against the stored summary, without writing anything.
+/// Shared by `settle_sales` and `quote_sales`.
+fn plan_batch(
+    env: &Env,
+    collection: &Address,
+    royalty: &Royalty,
+    sales: &soroban_sdk::Vec<(Address, i128)>,
+) -> Result<BatchPlan, ForgeError> {
+    let recipients = royalty_splits(env, royalty)?;
+    let tiers = royalty_tiers(env, collection);
+    let mut royalty_bps = soroban_sdk::Vec::new(env);
+    let mut settlements = soroban_sdk::Vec::new(env);
+    let mut per_sale_shares = soroban_sdk::Vec::new(env);
+    let mut gross_volume: i128 = 0;
+    let mut royalties_paid: i128 = 0;
+    for (_, amount) in sales.iter() {
+        let (shares, royalty_share, seller_net) =
+            split_recipients_for_amount(env, amount, royalty, &recipients, tiers.as_ref())?;
+        gross_volume = gross_volume
+            .checked_add(amount)
+            .ok_or(ForgeError::ArithmeticOverflow)?;
+        royalties_paid = royalties_paid
+            .checked_add(royalty_share)
+            .ok_or(ForgeError::ArithmeticOverflow)?;
+        royalty_bps.push_back(effective_bps_for_amount(royalty, tiers.as_ref(), amount));
+        settlements.push_back(Settlement {
+            royalty_share,
+            seller_net,
+        });
+        per_sale_shares.push_back(shares);
+    }
+    let summary = next_summary(env, collection, sales.len(), gross_volume, royalties_paid)?;
+    Ok(BatchPlan {
+        recipients,
+        royalty_bps,
+        settlements,
+        per_sale_shares,
+        gross_volume,
+        royalties_paid,
+        summary,
+    })
+}
+
 fn quote_inputs(
     env: &Env,
     collection: Address,
@@ -1612,6 +1776,16 @@ fn split_recipients_for_amount(
 }
 
 /// Load a collection's configured royalty ceiling, defaulting to 100%.
+/// Extend the collection's max-cap entry when one is stored, so the cap
+/// shares the lifetime of the split, tiers, and summary that settlement
+/// already renews. A collection without a custom cap has no entry to extend.
+fn bump_max_cap(env: &Env, collection: &Address) {
+    let cap_key = DataKey::MaxCap(collection.clone());
+    if env.storage().persistent().has(&cap_key) {
+        bump_entry(env, &cap_key);
+    }
+}
+
 fn max_royalty_cap(env: &Env, collection: &Address) -> u32 {
     env.storage()
         .persistent()
@@ -1903,6 +2077,14 @@ mod events {
     }
 
     #[contractevent]
+    pub struct RoyaltySplitsConfigured {
+        #[topic]
+        pub collection: Address,
+        pub recipients: soroban_sdk::Vec<RoyaltyShare>,
+        pub total_bps: u32,
+    }
+
+    #[contractevent]
     pub struct SaleSettled {
         #[topic]
         pub collection: Address,
@@ -1944,6 +2126,20 @@ mod events {
             collection: royalty.collection.clone(),
             recipient: royalty.recipient.clone(),
             bps: royalty.bps,
+        }
+        .publish(env);
+    }
+
+    pub fn royalty_splits_configured(
+        env: &Env,
+        collection: &Address,
+        recipients: &soroban_sdk::Vec<RoyaltyShare>,
+        total_bps: u32,
+    ) {
+        RoyaltySplitsConfigured {
+            collection: collection.clone(),
+            recipients: recipients.clone(),
+            total_bps,
         }
         .publish(env);
     }
@@ -2019,9 +2215,15 @@ mod events {
 #[cfg(test)]
 mod authz;
 #[cfg(test)]
+mod batch_quote_props;
+#[cfg(test)]
+mod cap_props;
+#[cfg(test)]
 mod props;
 #[cfg(test)]
 mod tier_props;
+#[cfg(test)]
+mod ttl_boundaries;
 
 #[cfg(test)]
 mod indexer_fixtures;
@@ -4511,6 +4713,122 @@ mod tests {
             .unwrap();
         assert_eq!(err, ForgeError::TokenTransferFailed);
         assert_eq!(client.get_recipient_earnings(recipient, &token), 0);
+        assert_eq!(
+            client.try_get_settlement_summary(collection),
+            Err(Ok(ForgeError::NotFound))
+        );
+    }
+
+    #[test]
+    fn set_royalty_splits_emits_splits_configured_and_conserves_dust() {
+        let (env, token, tc, contract_id, client, accounts) = setup_settlement!();
+        let collection = &accounts.arbiter;
+        let payer = &accounts.user1;
+        let seller = &accounts.user3;
+        let r1 = &accounts.user2;
+        let r2 = Address::generate(&env);
+        let r3 = Address::generate(&env);
+
+        let splits = soroban_sdk::vec![
+            &env,
+            RoyaltyShare {
+                recipient: r1.clone(),
+                bps: 333,
+            },
+            RoyaltyShare {
+                recipient: r2.clone(),
+                bps: 333,
+            },
+            RoyaltyShare {
+                recipient: r3.clone(),
+                bps: 334,
+            },
+        ];
+        client.set_royalty_splits(collection, &splits);
+
+        let all_events = env.events().all();
+        let cfg_events = all_events.filter_by_contract(&contract_id);
+        assert_eq!(cfg_events.events().len(), 2);
+
+        // 101 * 333 / 10_000 = 3; 101 * 333 / 10_000 = 3; 101 * 334 / 10_000 = 3.
+        // Total royalties = 9, seller receives 92 (including dust).
+        let amount = 101_i128;
+        let quote = client.quote_sale(collection, &amount);
+        assert_eq!(quote.royalty_bps, 1_000);
+        assert_eq!(quote.royalty_amount, 9);
+        assert_eq!(quote.seller_net, 92);
+
+        let settled = client.settle_sale(collection, &token, payer, seller, &amount);
+        assert_eq!(settled.royalty_share, quote.royalty_amount);
+        assert_eq!(settled.seller_net, quote.seller_net);
+        assert_eq!(settled.royalty_share + settled.seller_net, amount);
+        assert_eq!(tc.balance(r1), 3);
+        assert_eq!(tc.balance(&r2), 3);
+        assert_eq!(tc.balance(&r3), 3);
+        assert_eq!(tc.balance(seller), 92);
+        assert_eq!(tc.balance(payer), 1_000 - amount);
+
+        // Verify batch quote parity and conservation across multiple sales.
+        let batch =
+            soroban_sdk::vec![&env, (seller.clone(), 101_i128), (seller.clone(), 202_i128),];
+        let bq = client.quote_sales(collection, &batch);
+        let bs = client.settle_sales(collection, &token, payer, &batch);
+        assert_eq!(bs.len(), bq.quotes.len());
+        assert_eq!(
+            bs.get(0).unwrap().royalty_share,
+            bq.quotes.get(0).unwrap().royalty_amount
+        );
+        assert_eq!(
+            bs.get(0).unwrap().seller_net,
+            bq.quotes.get(0).unwrap().seller_net
+        );
+        assert_eq!(
+            bs.get(1).unwrap().royalty_share,
+            bq.quotes.get(1).unwrap().royalty_amount
+        );
+        assert_eq!(
+            bs.get(1).unwrap().seller_net,
+            bq.quotes.get(1).unwrap().seller_net
+        );
+        assert_eq!(bq.royalty_total + bq.seller_total, bq.gross_total);
+    }
+
+    #[test]
+    fn set_royalty_splits_batch_failure_is_atomic_across_recipients() {
+        let (env, token, tc, _contract_id, client, accounts) = setup_settlement!();
+        let collection = &accounts.arbiter;
+        let payer = &accounts.user1;
+        let seller = &accounts.user3;
+        let r1 = &accounts.user2;
+        let r2 = Address::generate(&env);
+
+        let splits = soroban_sdk::vec![
+            &env,
+            RoyaltyShare {
+                recipient: r1.clone(),
+                bps: 250,
+            },
+            RoyaltyShare {
+                recipient: r2.clone(),
+                bps: 250,
+            },
+        ];
+        client.set_royalty_splits(collection, &splits);
+
+        // First sale (400) fits in payer's 1_000 balance; second sale (800) fails.
+        let batch =
+            soroban_sdk::vec![&env, (seller.clone(), 400_i128), (seller.clone(), 800_i128),];
+        let err = client
+            .try_settle_sales(collection, &token, payer, &batch)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, ForgeError::TokenTransferFailed);
+        assert_eq!(tc.balance(payer), 1_000);
+        assert_eq!(tc.balance(seller), 0);
+        assert_eq!(tc.balance(r1), 0);
+        assert_eq!(tc.balance(&r2), 0);
+        assert_eq!(client.get_recipient_earnings(r1, &token), 0);
+        assert_eq!(client.get_recipient_earnings(&r2, &token), 0);
         assert_eq!(
             client.try_get_settlement_summary(collection),
             Err(Ok(ForgeError::NotFound))

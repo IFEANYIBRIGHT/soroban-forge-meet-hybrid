@@ -5,6 +5,9 @@ secondary sales — distributed by `distribute` (real SEP-41 royalty payout)
 and settled atomically in real SEP-41 tokens by `settle_sale` (one sale) or
 `settle_sales` (a capped, all-or-nothing batch).
 
+Integrating a marketplace? See the
+[Integration Guide](./marketplace-royalties-integration.md).
+
 ## Interface
 
 ```rust
@@ -28,6 +31,7 @@ fn get_settlement_summary(collection) -> Result<SettlementSummary, ForgeError>
 fn get_settlement_summary_for_token(collection, token) -> Result<TokenSettlementSummary, ForgeError>
 fn get_recipient_earnings(recipient, token) -> i128
 fn quote_sale(collection, amount) -> Result<SaleQuote, ForgeError>
+fn quote_sales(collection, sales: Vec<(seller, amount)>) -> Result<BatchQuote, ForgeError>
 fn preview_settlement(collection, amount) -> Result<SettlementPreview, ForgeError>
 fn touch_ttl(collection) -> Result<(), ForgeError>
 
@@ -113,6 +117,23 @@ returned numbers are the settlement's own, floor rounding included, and
 `royalty_amount + seller_net == gross` exactly. A `Disabled` configuration
 quotes at zero bps, matching `settle_sale`'s settle-in-full behavior. The
 quote never mutates storage, requires no authorization, and emits no events.
+
+### Batch quotes
+
+`quote_sales(collection, sales)` is the read-only counterpart of
+`settle_sales`: it takes the same `sales` argument (up to `MAX_SETTLE_SALES`
+(20) `(seller, amount)` pairs) and returns a `BatchQuote { quotes, gross_total,
+royalty_total, seller_total }` — one `SaleQuote` per sale in order, plus the
+batch totals, with `royalty_total + seller_total == gross_total` exactly. It
+runs the same `validate_batch` and `plan_batch` code as `settle_sales`, so it
+fails with the same errors (`NotFound` for an unregistered collection,
+`InvalidInput` for an empty or oversized batch or a non-positive amount,
+`ArithmeticOverflow` from the split math or the aggregate check against the
+stored summary) and returns exactly what the settlement pays, floor rounding
+included. It never moves tokens, writes storage, requires authorization,
+emits events, or extends a TTL. The seller addresses do not affect the
+quote; they are accepted so a marketplace can pass the same `sales` array to
+`quote_sales` and then to `settle_sales`.
 
 ### Batch settlement
 
@@ -237,9 +258,17 @@ A permissionless public keeper entrypoint `touch_ttl(collection)` allows
 anyone to bump persistent storage TTL for a collection's `Royalty` and
 `Summary` records.
 
+`distribute`, `settle_sale`, and `settle_sales` also extend the `MaxCap` and
+`Tiers` entries when they are stored, so a collection that keeps settling
+sales keeps its whole configuration alive. A `PendingRotation` is the one
+exception: it is written once, by `propose_recipient_rotation`, and stays
+valid for 30 days from that proposal. Settlement and `touch_ttl` do not
+extend it, and proposing the rotation again renews it.
+
 ## Events
 
-- `RoyaltyConfigured` (topic: `collection`) — emitted on `set_royalty` / `set_royalty_splits`. Contains `recipient` and `bps`.
+- `RoyaltyConfigured` (topic: `collection`) — emitted on `set_royalty` / `set_royalty_splits`. Contains `recipient` and `bps` (for multi-recipient splits, the first recipient and total `bps`).
+- `RoyaltySplitsConfigured` (topic: `collection`) — emitted on `set_royalty_splits`. Contains the full ordered `recipients: Vec<RoyaltyShare>` list and `total_bps`.
 - `SaleSettled` (topic: `collection`) — emitted on `settle_sale` / `settle_sales` / `distribute`. Contains `token`, `payer`, `seller`, `royalty_recipient`, `gross_amount`, `seller_net`, `royalty_share`.
 - `RecipientRotationProposed` (topic: `collection`) — emitted on `propose_recipient_rotation`. Contains `current` and `new_recipient`.
 - `RecipientRotationAccepted` (topic: `collection`) — emitted on `accept_recipient_rotation`. Contains `previous` and `new_recipient`.
@@ -394,6 +423,8 @@ persistent storage TTL on every write to a 30-day horizon
 (`30 * DAY_IN_LEDGERS = 518,400` ledgers).
 
 A permissionless public keeper entrypoint `touch_ttl(collection)` allows anyone to bump persistent storage TTL for a collection's `Royalty`, `Splits`, `MaxCap`, `Tiers`, and `Summary` records. If no royalty configuration exists for `collection`, `touch_ttl` returns `ForgeError::NotFound`.
+
+`distribute`, `settle_sale`, and `settle_sales` also extend the `MaxCap` and `Tiers` entries when they are stored, so a collection that keeps settling sales keeps its whole configuration alive. A pending recipient rotation (`DataKey::PendingRotation(Address, Address)`) is the one exception: it is written once, by `propose_recipient_rotation`, and stays valid for 30 days from that proposal. Settlement and `touch_ttl` do not extend it, and proposing the rotation again renews it.
 
 ## Events
 
