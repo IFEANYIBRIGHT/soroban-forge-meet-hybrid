@@ -30,6 +30,7 @@ fn get_royalty_splits(collection) -> Result<Vec<RoyaltyShare>, ForgeError>
 fn get_settlement_summary(collection) -> Result<SettlementSummary, ForgeError>
 fn get_settlement_summary_for_token(collection, token) -> Result<TokenSettlementSummary, ForgeError>
 fn get_recipient_earnings(recipient, token) -> i128
+fn get_configured_collections(cursor, limit) -> Result<CollectionPage, ForgeError>
 fn quote_sale(collection, amount) -> Result<SaleQuote, ForgeError>
 fn quote_sales(collection, sales: Vec<(seller, amount)>) -> Result<BatchQuote, ForgeError>
 fn preview_settlement(collection, amount) -> Result<SettlementPreview, ForgeError>
@@ -41,6 +42,15 @@ fn accept_recipient_rotation(collection, current) -> Result<(), ForgeError>
 fn cancel_recipient_rotation(collection, current) -> Result<(), ForgeError>
 fn get_pending_rotation(collection, current) -> Option<Address>
 ```
+
+## Listing configured collections
+
+A collection is added to an index the first time `set_royalty` or
+`set_royalty_splits` succeeds for it. Call
+`get_configured_collections(cursor, limit)` with `cursor` 0, then pass back
+`next_cursor` until it is `None`. `limit` must be between 1 and
+`MAX_COLLECTION_PAGE_SIZE` (20). Collections configured before the index
+existed appear once they are configured again.
 
 ## Concepts
 
